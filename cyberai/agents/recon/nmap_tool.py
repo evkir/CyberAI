@@ -125,27 +125,35 @@ _TARGETED_SV_TIMEOUT = 90
 _MASS_OPEN_THRESHOLD = 100
 
 
-def _scanned_nothing(raw: str) -> bool:
-    """True when nmap reports that it scanned no address at all.
+def _scan_failure(raw: str) -> Optional[str]:
+    """Why a zero-exit nmap run is not a result, or None when it is one.
 
-    nmap exits zero on a target it could not resolve: it scans zero hosts,
-    writes a well-formed XML document with no host element, and calls that
-    success. Return code alone therefore cannot tell an empty result from a
-    clean one, and the caller cached the empty one for an hour.
+    nmap exits zero in two cases where it looked at nothing. A target it
+    could not resolve scans zero hosts and writes a well-formed document
+    with no host element. A target that resolves but answers none of the
+    discovery probes is counted as scanned and down, and again no host
+    element is written. Return code alone tells neither from a clean scan,
+    and the caller cached both for an hour.
 
-    The runstats total is read rather than the stderr text: the text is
-    prose that varies with version and locale, while the attribute is part
-    of the XML output contract. An empty document counts as nothing
-    scanned too -- a run that produced no parseable output did not look.
+    The runstats counts are read rather than the stderr text: the text is
+    prose that varies with version and locale, while the attributes are part
+    of the XML output contract. An empty document counts as nothing scanned
+    too -- a run that produced no parseable output did not look.
     """
     try:
         root = ET.fromstring(raw)
     except ET.ParseError:
-        return True
+        return "scanned no hosts"
     hosts = root.find("runstats/hosts")
-    if hosts is None:
-        return True
-    return hosts.get("total") == "0"
+    if hosts is None or hosts.get("total") == "0":
+        return "scanned no hosts"
+    if hosts.get("up") == "0":
+        return (
+            f"saw no host up: no host answered discovery "
+            f"(0 of {hosts.get('total')} scanned); -Pn skips discovery "
+            "for a target that drops ping probes"
+        )
+    return None
 
 
 def _exec_nmap(
@@ -170,9 +178,10 @@ def _exec_nmap(
             "ports": _parse_ports(result.stdout),
             "cached": False,
         }
-        if result.returncode == 0 and _scanned_nothing(result.stdout):
+        failure = _scan_failure(result.stdout) if result.returncode == 0 else None
+        if failure is not None:
             detail = (result.stderr or "").strip().splitlines()
-            parsed["error"] = "nmap scanned no hosts" + (f": {detail[0]}" if detail else "")
+            parsed["error"] = f"nmap {failure}" + (f": {detail[0]}" if detail else "")
         return parsed
     except subprocess.TimeoutExpired:
         return {
