@@ -68,6 +68,12 @@ _XML_ONE_HOST = (
 _XML_NO_HOST = (
     '<nmaprun><runstats><finished/><hosts up="0" down="0" total="0"/></runstats></nmaprun>'
 )
+# What a resolved name that never answered host discovery looks like: one
+# address scanned, none up, no host element. Shape taken from a live run
+# against scanme.nmap.org, which stopped answering unprivileged pings.
+_XML_HOST_DOWN = (
+    '<nmaprun><runstats><finished/><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+)
 
 
 def _fake_proc(stdout: str = "", rc: int = 0) -> MagicMock:
@@ -330,6 +336,46 @@ def test_a_scan_that_reached_no_host_is_not_cached():
         run_nmap("nowhere.invalid", flags="-T4 -p 22")
         run_nmap("nowhere.invalid", flags="-T4 -p 22")
     assert m.call_count == 2
+
+
+def test_a_host_that_never_answered_discovery_is_an_error() -> None:
+    """Nmap exits zero when the name resolves but nothing answers the ping
+    probes. The check read only the total, so a dead or ping-filtering target
+    came back as a live host with nothing open, and the nightly scanme test
+    blamed the parser for it.
+    """
+    fake = _fake_proc(stdout=_XML_HOST_DOWN, rc=0)
+    with patch.object(nmap_tool, "run_sealed", return_value=fake):
+        result = run_nmap("target.htb", flags="-T4 -p 22")
+    assert "no host answered discovery" in result["error"]
+    assert "-Pn" in result["error"]
+    assert "0 of 1 scanned" in result["error"]
+    assert "scanned no hosts" not in result["error"]
+    assert result["ports"] == []
+
+
+def test_a_host_that_never_answered_discovery_is_not_cached() -> None:
+    fake = _fake_proc(stdout=_XML_HOST_DOWN, rc=0)
+    with patch.object(nmap_tool, "run_sealed", return_value=fake) as m:
+        run_nmap("target.htb", flags="-T4 -p 22")
+        run_nmap("target.htb", flags="-T4 -p 22")
+    assert m.call_count == 2
+
+
+def test_a_run_nmap_itself_failed_is_not_labelled_as_scanning_nothing() -> None:
+    """A non-zero exit is nmap refusing or dying, and stderr says why. Reading
+    its empty stdout for runstats would call that run one that found no
+    hosts -- a diagnosis of the target for a failure of the tool.
+
+    Written because the mutant that dropped the return-code guard survived:
+    nothing fed the tool a failed run.
+    """
+    fake = _fake_proc(stdout="", rc=1)
+    fake.stderr = "QUITTING!\n"
+    with patch.object(nmap_tool, "run_sealed", return_value=fake):
+        result = run_nmap("target.htb", flags="-T4 -p 22")
+    assert result["returncode"] == 1
+    assert "scanned no hosts" not in result.get("error", "")
 
 
 def test_output_nmap_could_not_have_written_counts_as_nothing_scanned():
